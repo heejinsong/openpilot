@@ -252,7 +252,8 @@ def main():
   messaging.log_from_bytes(params.get("CarParams", block=True), car.CarParams)
 
   sm = messaging.SubMaster(['carState', 'carControl', 'selfdriveState', 'modelV2'], poll='modelV2')
-  pm = messaging.PubMaster(['lateralManeuverPlan', 'longitudinalPlan', 'alertDebug'])
+  # plannerd is off in WaypointMode, so we also own driverAssistance (selfdrived requires it alive)
+  pm = messaging.PubMaster(['lateralManeuverPlan', 'longitudinalPlan', 'driverAssistance', 'alertDebug'])
 
   tracker = WaypointTracker() # plan 저장
   udp_sock = None if USE_MOCK else _open_udp(UDP_PORT) # mock이 아닐때만 9845 listen
@@ -309,6 +310,11 @@ def main():
     long_plan.hasLead = False
     long_plan.speeds = [0.2]
     pm.send('longitudinalPlan', long_msg)
+
+    # no lane departure warnings in WaypointMode, but selfdrived needs the message alive at 20 Hz
+    assistance_msg = messaging.new_message('driverAssistance')
+    assistance_msg.valid = True
+    pm.send('driverAssistance', assistance_msg)
 
 
 if __name__ == '__main__':
