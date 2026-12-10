@@ -6,6 +6,14 @@ Input: UDP Float64MultiArray layout (x,y only) from the laptop ROS2 bridge.
   [version, t_sec, t_nsec, plan_sec, plan_nsec, n, x0,y0, ..., x7,y7]
   frame = imu_link (x forward, y left), ~20 Hz
 
+Timing: waypoint k targets plan_t + (k+1)*0.5 s, and plans arrive already aged (the E2E model
+takes ~2.3 s; t - plan_t carries that age, both stamps from the laptop's clock, so no clock sync
+is needed here). On receive the waypoint times are shifted by that age plus WAYPOINTS_TRANSIT_S
+(laptop-to-device latency, default 0.03), expired waypoints are dropped, and a plan with less
+than MIN_HORIZON_S left is rejected. Target speeds come from the remaining path, so a car behind
+schedule computes a catch-up speed, and the mux's stop plan (all points at the origin) still
+brakes the car.
+
 Smoothing (same (x,y) plan, nicer κ/a):
   - speed-proportional lookahead time
   - path-speed estimate + light moving average + curvature speed cap
@@ -58,6 +66,14 @@ A_LAT_MAX = 1.8               # m/s^2
 
 MIN_LOOKAHEAD = 1.0
 WAYPOINT_TIMEOUT_S = 0.5
+
+# A plan arrives already aged: its points were computed for the scene at plan_t, and the laptop
+# re-expressed them in the ego frame of t (the odom stamp). t - plan_t is on the wire; the hop
+# from t to arrival here (republish tick + ROS hops + UDP) is not measurable without clock sync,
+# so it is a settable constant.
+TRANSIT_S = float(os.environ.get("WAYPOINTS_TRANSIT_S", "0.03"))
+MIN_WAYPOINT_T = 0.1          # a waypoint due sooner than this is as good as passed: drop it
+MIN_HORIZON_S = 0.5           # a plan with less than this left is no plan
 
 UDP_PORT = int(os.environ.get("WAYPOINTS_UDP_PORT", "9845"))
 USE_MOCK = os.environ.get("WAYPOINTS_MOCK", "0") == "1"
@@ -155,9 +171,15 @@ class WaypointTracker:
       raise ValueError(f"expected n={N_WAYPOINTS}, got {plan.n}")
 
     now = time.monotonic() if recv_mono is None else recv_mono
-    self.t = plan.waypoint_times_from_plan()
-    self.x = plan.x.astype(float)
-    self.y = plan.y.astype(float)
+    # waypoint k targets plan_t + (k+1)*0.5; shift onto "seconds from now" and drop what has passed
+    age = max(plan.odom_t_s - plan.plan_t_s, 0.0) + TRANSIT_S
+    t = plan.waypoint_times_from_plan() - age
+    keep = t >= MIN_WAYPOINT_T
+    if t[-1] < MIN_HORIZON_S or int(np.count_nonzero(keep)) < 2:
+      raise ValueError(f"plan expired: {age:.2f}s old leaves {max(t[-1], 0.0):.2f}s of horizon")
+    self.t = t[keep]
+    self.x = plan.x[keep].astype(float)
+    self.y = plan.y[keep].astype(float)
     self.v = speeds_from_path(self.t, self.x, self.y)
     self.has_waypoints = True
     self.last_recv_mono = now
