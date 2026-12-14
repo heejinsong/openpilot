@@ -1,0 +1,455 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1">
+  <title>Comma 4 Control Deck</title>
+  <style>
+    :root {
+      --bg: #0e1116;
+      --card: #171c24;
+      --border: #2a3240;
+      --text: #f0f4f8;
+      --muted: #8b98a9;
+      --accent: #3b82f6;
+      --green: #10b981;
+      --danger: #ef4444;
+      --warn: #f59e0b;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      padding-bottom: 40px;
+    }
+    header {
+      position: sticky;
+      top: 0;
+      z-index: 10;
+      background: rgba(14, 17, 22, 0.94);
+      backdrop-filter: blur(8px);
+      border-bottom: 1px solid var(--border);
+      padding: 14px 18px 0;
+    }
+    .top-bar {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      margin-bottom: 12px;
+    }
+    .title { font-size: 20px; font-weight: 700; }
+    .toast {
+      font-size: 13px;
+      color: var(--green);
+      background: rgba(16, 185, 129, 0.12);
+      padding: 6px 12px;
+      border-radius: 999px;
+    }
+    .tabs {
+      display: flex;
+      gap: 8px;
+      overflow-x: auto;
+    }
+    .tab {
+      background: transparent;
+      color: var(--muted);
+      border: none;
+      border-bottom: 3px solid transparent;
+      padding: 10px 16px;
+      font-size: 16px;
+      font-weight: 600;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+    .tab.active {
+      color: #fff;
+      border-bottom-color: var(--accent);
+    }
+    main {
+      max-width: 860px;
+      margin: 18px auto;
+      padding: 0 16px;
+    }
+    .banner {
+      display: none;
+      background: rgba(245, 158, 11, 0.15);
+      border: 1px solid var(--warn);
+      color: #fcd34d;
+      padding: 12px 16px;
+      border-radius: 12px;
+      margin-bottom: 16px;
+      justify-content: space-between;
+      align-items: center;
+      gap: 12px;
+    }
+    .banner.show { display: flex; }
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 16px 18px;
+      margin-bottom: 12px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 16px;
+    }
+    .card-col {
+      flex-direction: column;
+      align-items: stretch;
+    }
+    .item-title { font-size: 17px; font-weight: 600; margin-bottom: 4px; }
+    .item-desc { font-size: 13px; color: var(--muted); line-height: 1.4; }
+    .item-key { font-family: monospace; font-size: 12px; color: #60a5fa; margin-top: 4px; }
+    .switch {
+      position: relative;
+      width: 60px;
+      height: 34px;
+      flex-shrink: 0;
+    }
+    .switch input { opacity: 0; width: 0; height: 0; }
+    .slider {
+      position: absolute;
+      cursor: pointer;
+      inset: 0;
+      background: #334155;
+      border-radius: 34px;
+      transition: .2s;
+    }
+    .slider:before {
+      position: absolute;
+      content: "";
+      height: 26px;
+      width: 26px;
+      left: 4px;
+      bottom: 4px;
+      background: white;
+      border-radius: 50%;
+      transition: .2s;
+    }
+    input:checked + .slider { background: var(--green); }
+    input:checked + .slider:before { transform: translateX(26px); }
+    .seg-group {
+      display: flex;
+      gap: 8px;
+      margin-top: 10px;
+    }
+    .seg-btn {
+      flex: 1;
+      padding: 12px;
+      border-radius: 10px;
+      border: 1px solid var(--border);
+      background: #11161d;
+      color: var(--muted);
+      font-size: 15px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .seg-btn.active {
+      background: var(--accent);
+      color: #fff;
+      border-color: var(--accent);
+    }
+    .input-row {
+      display: flex;
+      gap: 8px;
+      margin-top: 8px;
+    }
+    input[type="text"], select {
+      flex: 1;
+      background: #0e1116;
+      border: 1px solid var(--border);
+      color: #fff;
+      padding: 10px 12px;
+      border-radius: 10px;
+      font-size: 15px;
+    }
+    .btn {
+      padding: 10px 16px;
+      border-radius: 10px;
+      border: none;
+      background: var(--accent);
+      color: #fff;
+      font-size: 15px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .btn-danger { background: var(--danger); }
+    .btn-warn { background: var(--warn); color: #111; }
+    .info-val { font-family: monospace; font-size: 15px; color: #e2e8f0; }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="top-bar">
+      <div class="title">Comma 4 Control Deck</div>
+      <div class="toast" id="toast">연결됨</div>
+    </div>
+    <div class="tabs">
+      <button class="tab active" data-tab="toggles" onclick="switchTab('toggles')">Toggles</button>
+      <button class="tab" data-tab="developer" onclick="switchTab('developer')">Developer</button>
+      <button class="tab" data-tab="software" onclick="switchTab('software')">Software</button>
+      <button class="tab" data-tab="device" onclick="switchTab('device')">Device</button>
+      <button class="tab" data-tab="network" onclick="switchTab('network')">Network</button>
+      <button class="tab" data-tab="all" onclick="switchTab('all')">All Params</button>
+    </div>
+  </header>
+
+  <main>
+    <div class="banner" id="restartBanner">
+      <span>일부 설정은 openpilot 또는 기기 재부팅 후 적용됩니다.</span>
+      <button class="btn btn-warn" onclick="runAction('reboot')">지금 재부팅</button>
+    </div>
+    <div id="content"></div>
+  </main>
+
+  <script>
+    let currentTab = 'toggles';
+    let stateMap = {};
+    let allParams = [];
+    let sysInfo = {};
+
+    const TOGGLES_SPEC = [
+      { key: 'OpenpilotEnabledToggle', title: 'Enable openpilot', desc: 'openpilot 주행 보조 활성화 (해제 시 순정 보조 사용)', restart: true },
+      { key: 'ExperimentalMode', title: 'Experimental Mode', desc: 'End-to-End 종방향 제어(신호등/정지선 인식) 활성화' },
+      { key: 'IsMetric', title: 'Use Metric Units', desc: '속도 및 거리를 km/h, 미터 단위로 표시' },
+      { key: 'IsLdwEnabled', title: 'Lane Departure Warnings', desc: '50 km/h 이상에서 방향지시등 없이 차선 이탈 시 경고' },
+      { key: 'AlwaysOnDM', title: 'Always-On Driver Monitor', desc: 'openpilot 비활성 상태에서도 운전자 모니터링 유지' },
+      { key: 'RecordFront', title: 'Record & Upload Cabin Camera', desc: '실내 운전자 카메라 영상 녹화 및 업로드', restart: true },
+      { key: 'RecordAudio', title: 'Record & Upload Mic Audio', desc: '주행 중 마이크 오디오 녹음', restart: true },
+    ];
+
+    const DEV_SPEC = [
+      { key: 'WaypointMode', title: 'Waypoint Mode', desc: '외부 ROS 2 / UDP 플래너 궤적 추종 모드 (다른 디버그 모드 자동 해제)', exclusive: true },
+      { key: 'JoystickDebugMode', title: 'Joystick Debug Mode', desc: '조이스틱 수동 제어 디버그 모드 (다른 디버그 모드 자동 해제)', exclusive: true },
+      { key: 'LongitudinalManeuverMode', title: 'Longitudinal Maneuver Mode', desc: '종방향 가감속 테스트 매뉴버 모드 (다른 디버그 모드 자동 해제)', exclusive: true },
+      { key: 'LateralManeuverMode', title: 'Lateral Maneuver Mode', desc: '횡방향 조향 테스트 매뉴버 모드 (Experimental Mode 자동 해제)', exclusive: true },
+      { key: 'AlphaLongitudinalEnabled', title: 'Alpha Longitudinal Control', desc: '알파 단계 종방향 제어 활성화', restart: true },
+      { key: 'ShowDebugInfo', title: 'Show Debug Info', desc: '기기 화면에 FPS 및 터치 좌표 디버그 표시' },
+    ];
+
+    function showToast(msg, isErr = false) {
+      const el = document.getElementById('toast');
+      el.textContent = msg;
+      el.style.color = isErr ? '#fca5a5' : '#6ee7b7';
+      el.style.background = isErr ? 'rgba(239,68,68,0.2)' : 'rgba(16,185,129,0.15)';
+    }
+
+    async function fetchState() {
+      try {
+        const res = await fetch('/api/state');
+        const data = await res.json();
+        allParams = data.params || [];
+        sysInfo = data.system || {};
+        stateMap = {};
+        allParams.forEach(p => { stateMap[p.key] = p.value; });
+        render();
+      } catch (e) {
+        showToast('서버 연결 오류', true);
+      }
+    }
+
+    async function updateParam(key, value, needsRestart = false) {
+      try {
+        const res = await fetch('/api/param', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ key, value })
+        });
+        const data = await res.json();
+        if (data.ok) {
+          showToast(`적용됨: ${key} = ${data.value}`);
+          if (needsRestart) document.getElementById('restartBanner').classList.add('show');
+          await fetchState();
+        } else {
+          showToast(data.error || '변경 실패', true);
+        }
+      } catch (e) {
+        showToast('요청 실패', true);
+      }
+    }
+
+    async function runAction(action) {
+      const label = action === 'reboot' ? '재부팅' : '전원 종료';
+      if (!confirm(`정말로 Comma 4 기기를 ${label}하시겠습니까?`)) return;
+      const res = await fetch('/api/action', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action })
+      });
+      const data = await res.json();
+      showToast(data.message || `${label} 요청 완료`);
+    }
+
+    function switchTab(tab) {
+      currentTab = tab;
+      document.querySelectorAll('.tab').forEach(btn => {
+        btn.classList.toggle('active', btn.dataset.tab === tab);
+      });
+      render();
+    }
+
+    function toggleCard(item) {
+      const checked = Boolean(stateMap[item.key]);
+      return `
+        <div class="card">
+          <div>
+            <div class="item-title">${item.title}</div>
+            <div class="item-desc">${item.desc}</div>
+            <div class="item-key">${item.key}</div>
+          </div>
+          <label class="switch">
+            <input type="checkbox" ${checked ? 'checked' : ''} onchange="updateParam('${item.key}', this.checked, ${Boolean(item.restart)})">
+            <span class="slider"></span>
+          </label>
+        </div>
+      `;
+    }
+
+    function render() {
+      const root = document.getElementById('content');
+      if (currentTab === 'toggles') {
+        const curP = String(stateMap['LongitudinalPersonality'] ?? '1');
+        const personalities = [
+          { val: '0', label: 'Aggressive (가깝게)' },
+          { val: '1', label: 'Standard (표준)' },
+          { val: '2', label: 'Relaxed (여유롭게)' },
+        ];
+        let html = `
+          <div class="card card-col">
+            <div class="item-title">Driving Personality</div>
+            <div class="item-desc">차간 거리 및 가감속 성향 선택 (LongitudinalPersonality)</div>
+            <div class="seg-group">
+              ${personalities.map(p => `
+                <button class="seg-btn ${curP === p.val ? 'active' : ''}" onclick="updateParam('LongitudinalPersonality', '${p.val}')">${p.label}</button>
+              `).join('')}
+            </div>
+          </div>
+        `;
+        html += TOGGLES_SPEC.map(toggleCard).join('');
+        root.innerHTML = html;
+        return;
+      }
+
+      if (currentTab === 'developer') {
+        const gh = stateMap['GithubUsername'] || '';
+        let html = DEV_SPEC.map(toggleCard).join('');
+        html += `
+          <div class="card card-col">
+            <div class="item-title">GitHub Username (SSH Keys)</div>
+            <div class="item-desc">등록된 GitHub 계정 이름 (GithubUsername)</div>
+            <div class="input-row">
+              <input type="text" id="ghInput" value="${gh}" placeholder="GitHub username">
+              <button class="btn" onclick="updateParam('GithubUsername', document.getElementById('ghInput').value)">저장</button>
+            </div>
+          </div>
+        `;
+        root.innerHTML = html;
+        return;
+      }
+
+      if (currentTab === 'software') {
+        const ver = stateMap['Version'] || 'N/A';
+        const branch = stateMap['GitBranch'] || 'N/A';
+        const target = stateMap['UpdaterTargetBranch'] || '';
+        const avail = (stateMap['UpdaterAvailableBranches'] || '').split(',').map(s => s.trim()).filter(Boolean);
+        const upState = stateMap['UpdaterState'] || 'idle';
+        root.innerHTML = `
+          <div class="card"><div><div class="item-title">Current Version</div><div class="item-key">Version</div></div><div class="info-val">${ver}</div></div>
+          <div class="card"><div><div class="item-title">Current Git Branch</div><div class="item-key">GitBranch</div></div><div class="info-val">${branch}</div></div>
+          <div class="card"><div><div class="item-title">Updater State</div><div class="item-key">UpdaterState</div></div><div class="info-val">${upState}</div></div>
+          <div class="card card-col">
+            <div class="item-title">Target Branch</div>
+            <div class="item-desc">업데이트 대상 브랜치 설정 (UpdaterTargetBranch)</div>
+            <div class="input-row">
+              ${avail.length ? `
+                <select id="branchSel">
+                  ${avail.map(b => `<option value="${b}" ${b === target ? 'selected' : ''}>${b}</option>`).join('')}
+                </select>
+                <button class="btn" onclick="updateParam('UpdaterTargetBranch', document.getElementById('branchSel').value)">변경</button>
+              ` : `
+                <input type="text" id="branchInput" value="${target}" placeholder="대상 브랜치명">
+                <button class="btn" onclick="updateParam('UpdaterTargetBranch', document.getElementById('branchInput').value)">저장</button>
+              `}
+            </div>
+          </div>
+        `;
+        return;
+      }
+
+      if (currentTab === 'device') {
+        const dongle = stateMap['DongleId'] || 'N/A';
+        const serial = stateMap['HardwareSerial'] || 'N/A';
+        const car = stateMap['CarSelectedName'] || stateMap['CachedFingerprint'] || 'Auto';
+        root.innerHTML = `
+          <div class="card"><div><div class="item-title">Dongle ID</div><div class="item-key">DongleId</div></div><div class="info-val">${dongle}</div></div>
+          <div class="card"><div><div class="item-title">Hardware Serial</div><div class="item-key">HardwareSerial</div></div><div class="info-val">${serial}</div></div>
+          <div class="card"><div><div class="item-title">Car / Fingerprint</div><div class="item-key">CarSelectedName</div></div><div class="info-val">${car}</div></div>
+          <div class="card">
+            <div>
+              <div class="item-title">Power Control</div>
+              <div class="item-desc">기기 재부팅 또는 안전 종료</div>
+            </div>
+            <div style="display:flex; gap:10px;">
+              <button class="btn btn-warn" onclick="runAction('reboot')">Reboot</button>
+              <button class="btn btn-danger" onclick="runAction('poweroff')">Power Off</button>
+            </div>
+          </div>
+        `;
+        return;
+      }
+
+      if (currentTab === 'network') {
+        const apn = stateMap['GsmApn'] || '';
+        root.innerHTML = `
+          <div class="card"><div><div class="item-title">Connected Wi-Fi SSID</div><div class="item-desc">현재 연결된 무선 네트워크</div></div><div class="info-val">${sysInfo.ssid || 'N/A'}</div></div>
+          <div class="card"><div><div class="item-title">Device IP Address</div><div class="item-desc">로컬 네트워크 IP</div></div><div class="info-val">${sysInfo.ip || 'N/A'}</div></div>
+          <div class="card card-col">
+            <div class="item-title">Cellular APN (GsmApn)</div>
+            <div class="item-desc">유심 셀룰러 통신 APN 설정</div>
+            <div class="input-row">
+              <input type="text" id="apnInput" value="${apn}" placeholder="예: internet">
+              <button class="btn" onclick="updateParam('GsmApn', document.getElementById('apnInput').value)">저장</button>
+            </div>
+          </div>
+        `;
+        return;
+      }
+
+      if (currentTab === 'all') {
+        const q = (window._allFilter || '').toLowerCase();
+        const filtered = allParams.filter(p => !q || p.key.toLowerCase().includes(q) || String(p.value).toLowerCase().includes(q));
+        root.innerHTML = `
+          <div class="input-row" style="margin-bottom:14px;">
+            <input type="text" placeholder="파라미터 키 검색..." value="${window._allFilter || ''}" oninput="window._allFilter = this.value; render();">
+            <button class="btn" onclick="fetchState()">새로고침</button>
+          </div>
+          ${filtered.map(p => `
+            <div class="card">
+              <div style="min-width:0; flex:1;">
+                <div class="item-title" style="word-break:break-all;">${p.key}</div>
+                <div class="item-desc" style="word-break:break-all;">${p.is_bool ? (p.value ? 'True (1)' : 'False (0)') : (p.value || '(비어 있음)')}</div>
+              </div>
+              ${p.is_bool ? `
+                <label class="switch">
+                  <input type="checkbox" ${p.value ? 'checked' : ''} onchange="updateParam('${p.key}', this.checked)">
+                  <span class="slider"></span>
+                </label>
+              ` : `
+                <div style="display:flex; gap:6px;">
+                  <input type="text" id="raw_${p.key}" value="${String(p.value).replace(/"/g, '&quot;')}" style="width:140px;">
+                  <button class="btn" onclick="updateParam('${p.key}', document.getElementById('raw_${p.key}').value)">저장</button>
+                </div>
+              `}
+            </div>
+          `).join('')}
+        `;
+      }
+    }
+
+    fetchState();
+  </script>
+</body>
+</html>
