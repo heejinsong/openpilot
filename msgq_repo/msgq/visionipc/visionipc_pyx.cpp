@@ -3,7 +3,12 @@
 /* BEGIN: Cython Metadata
 {
     "distutils": {
-        "depends": [],
+        "depends": [
+            "msgq/visionipc/visionbuf.h",
+            "msgq/visionipc/visionipc.h",
+            "msgq/visionipc/visionipc_client.h",
+            "msgq/visionipc/visionipc_server.h"
+        ],
         "language": "c++",
         "name": "msgq.visionipc.visionipc_pyx",
         "sources": [

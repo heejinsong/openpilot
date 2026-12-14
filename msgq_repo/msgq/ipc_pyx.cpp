@@ -3,7 +3,10 @@
 /* BEGIN: Cython Metadata
 {
     "distutils": {
-        "depends": [],
+        "depends": [
+            "msgq/impl_fake.h",
+            "msgq/ipc.h"
+        ],
         "language": "c++",
         "name": "msgq.ipc_pyx",
         "sources": [
