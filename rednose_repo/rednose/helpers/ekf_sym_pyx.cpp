@@ -3,7 +3,10 @@
 /* BEGIN: Cython Metadata
 {
     "distutils": {
-        "depends": [],
+        "depends": [
+            "rednose/helpers/ekf_load.h",
+            "rednose/helpers/ekf_sym.h"
+        ],
         "language": "c++",
         "name": "rednose.helpers.ekf_sym_pyx",
         "sources": [
