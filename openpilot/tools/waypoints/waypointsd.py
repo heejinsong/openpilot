@@ -1,30 +1,30 @@
 #!/usr/bin/env python3
 """
-waypointsd: external timed waypoints (imu_link) -> lat + long setpoints for controlsd.
+waypointsd: external timed waypoints (imu_link) -> delay-compensated curvature + accel for controlsd.
 
 Input: UDP Float64MultiArray layout (x,y only) from the laptop ROS2 bridge.
   [version, t_sec, t_nsec, plan_sec, plan_nsec, n, x0,y0, ..., x7,y7]
-  frame = imu_link (x forward, y left), ~20 Hz
+  frame = imu_link (x forward, y left) at the odom stamp t; waypoint k targets plan_t + (k+1)*0.5 s.
 
-Timing: waypoint k targets plan_t + (k+1)*0.5 s, and plans arrive already aged (the E2E model
-takes ~2.3 s; t - plan_t carries that age, both stamps from the laptop's clock, so no clock sync
-is needed here). On receive the waypoint times are shifted by that age plus WAYPOINTS_TRANSIT_S
-(laptop-to-device latency, default 0.03), expired waypoints are dropped, and a plan with less
-than MIN_HORIZON_S left is rejected. Target speeds come from the remaining path, so a car behind
-schedule computes a catch-up speed, and the mux's stop plan (all points at the origin) still
-brakes the car.
+Output, like modeld's `action` (see trajectory.py for the math):
+  lateralManeuverPlan.desiredCurvature  curvature needed one lateral delay from now
+  longitudinalPlan.aTarget / shouldStop acceleration needed one longitudinal delay from now
+controlsd turns these into torque/angle and accel commands exactly as it does for the E2E model.
 
-Smoothing (same (x,y) plan, nicer κ/a):
-  - speed-proportional lookahead time
-  - path-speed estimate + light moving average + curvature speed cap
-  - EMA + rate limits (jerk) on κ and a
+Timing: plans arrive already aged (t - plan_t, both laptop clock, ~2.3 s with the E2E planner) plus
+WAYPOINTS_TRANSIT_S (laptop-to-device latency, default 0.03). Each plan is pinned to the ground with
+the device's own odometry at its odom stamp, so the car's motion during transit and between plans is
+accounted for, and the path is sampled at the absolute time each command will take effect.
 
-Fallback: WAYPOINTS_MOCK=1 -> straight-line mock.
-When WaypointMode is on, plannerd is stopped; this process owns longitudinalPlan.
+Plan loss (nothing fresh for WAYPOINT_TIMEOUT_S, or the plan's horizon used up): lateral hands back
+to the E2E model (lateralManeuverPlan invalid, as before) and the car decelerates at LOSS_DECEL to a
+stop instead of holding speed. The onroad debug alert says so.
+
+Fallback: WAYPOINTS_MOCK=1 -> straight-line mock at the current speed.
+When WaypointMode is on, plannerd is stopped; this process owns longitudinalPlan and driverAssistance.
 """
 from __future__ import annotations
 
-import math
 import os
 import socket
 import time
@@ -35,212 +35,80 @@ from openpilot.cereal import messaging
 from opendbc.car.interfaces import ACCEL_MIN, ACCEL_MAX
 from opendbc.car.structs import car
 from openpilot.common.params import Params
-from openpilot.common.realtime import DT_MDL
+from openpilot.common.realtime import DT_MDL, Priority, Ratekeeper, config_realtime_process
 from openpilot.common.swaglog import cloudlog
-from openpilot.selfdrive.controls.lib.drive_helpers import MIN_SPEED, should_stop, smooth_value
-from openpilot.tools.waypoints.plan_msg import (
-  DT_WAYPOINT,
-  UnpackedPlan,
-  unpack_plan_bytes,
-)
+from openpilot.tools.waypoints.plan_msg import DT_WAYPOINT, UnpackedPlan, unpack_plan_bytes
+from openpilot.tools.waypoints.trajectory import EgoOdometry, TrackingController, Trajectory, trajectory_from_plan
 
 N_WAYPOINTS = 8
 T_WAYPOINTS = (np.arange(N_WAYPOINTS, dtype=float) + 1.0) * DT_WAYPOINT  # 0.5 .. 4.0
 
-# Lookahead time scales with speed: t = clip(L/v), L = clip(gain*v, Lmin, Lmax)
-LOOKAHEAD_GAIN = 1.0          # seconds of "distance gain" ~ L ≈ v * gain at mid speeds
-LOOKAHEAD_MIN_M = 3.0
-LOOKAHEAD_MAX_M = 12.0
-ACTION_T_MIN = 0.35
-ACTION_T_MAX = 1.2
+# No new plan for this long -> plan lost. Between plans the last one is still followed (it is timed and
+# pinned to the ground, and a fresh plan covers ~3.7 s), so this only has to outlast the planner's gaps:
+# 1.0 s rides out one or two missed plans at 3 Hz. The horizon check in active() still applies.
+WAYPOINT_TIMEOUT_S = float(os.environ.get("WAYPOINTS_TIMEOUT_S", "1.0"))
+END_MARGIN_S = 0.1            # plan lost once less than this is left of its horizon
+LOSS_DECEL = -1.0             # m/s^2 while no plan
+LOSS_JERK = 1.0               # m/s^3 ramp into LOSS_DECEL
 
-LAT_SMOOTH_SECONDS = 0.2
-LONG_SMOOTH_SECONDS = 0.4
-
-# Rate limits after EMA (comfort)
-MAX_KAPPA_RATE = 0.12          # 1/m per second
-MAX_ACCEL_JERK = 1.2           # m/s^3
-
-# Soft lateral accel cap used only to trim path-derived speeds in bends
-A_LAT_MAX = 1.8               # m/s^2
-
-MIN_LOOKAHEAD = 1.0
-WAYPOINT_TIMEOUT_S = 0.5
-
-# A plan arrives already aged: its points were computed for the scene at plan_t, and the laptop
-# re-expressed them in the ego frame of t (the odom stamp). t - plan_t is on the wire; the hop
-# from t to arrival here (republish tick + ROS hops + UDP) is not measurable without clock sync,
-# so it is a settable constant.
+# The hop from the odom stamp t to arrival here (republish tick + ROS hops + UDP) is not measurable
+# without clock sync, so it is a settable constant.
 TRANSIT_S = float(os.environ.get("WAYPOINTS_TRANSIT_S", "0.03"))
-MIN_WAYPOINT_T = 0.1          # a waypoint due sooner than this is as good as passed: drop it
-MIN_HORIZON_S = 0.5           # a plan with less than this left is no plan
 
 UDP_PORT = int(os.environ.get("WAYPOINTS_UDP_PORT", "9845"))
 USE_MOCK = os.environ.get("WAYPOINTS_MOCK", "0") == "1"
 
 
-def lookahead_time(v_ego: float) -> float:
-  """Speed-proportional lookahead horizon along the timed plan."""
-  v = max(v_ego, MIN_SPEED)
-  L = float(np.clip(LOOKAHEAD_GAIN * v, LOOKAHEAD_MIN_M, LOOKAHEAD_MAX_M))
-  return float(np.clip(L / v, ACTION_T_MIN, ACTION_T_MAX))
+class WaypointFollower:
+  """Owns the odometry, the current trajectory and the tracking controller."""
 
+  def __init__(self, dt: float = DT_MDL):
+    self.odom = EgoOdometry()
+    self.ctrl = TrackingController(dt)
+    self.traj: Trajectory | None = None
+    self.last_recv_mono = -1e9
+    self.plan_latency = 0.0       # t - plan_t of the last plan (planner latency, laptop clock)
+    self.dt = dt
 
-def rate_limit(new: float, prev: float, max_rate: float, dt: float) -> float:
-  if dt <= 0 or max_rate <= 0:
-    return new
-  return float(prev + np.clip(new - prev, -max_rate * dt, max_rate * dt))
+  def update_odometry(self, now: float, v_ego: float, curvature_meas: float) -> None:
+    self.odom.update(now, v_ego, curvature_meas)
 
-
-def curvature_from_local_waypoints(t: np.ndarray, x: np.ndarray, y: np.ndarray,
-                                  action_t: float) -> tuple[float, float, float]:
-  x_t = float(np.interp(action_t, t, x))
-  y_t = float(np.interp(action_t, t, y))
-  L = max(math.hypot(x_t, y_t), MIN_LOOKAHEAD)
-  alpha = math.atan2(y_t, x_t)
-  kappa = 2.0 * math.sin(alpha) / L
-  return float(kappa), x_t, y_t
-
-
-def _segment_curvatures(x: np.ndarray, y: np.ndarray) -> np.ndarray:
-  """Rough |κ| at each waypoint from consecutive triples (endpoints copy neighbor)."""
-  n = len(x)
-  kappa = np.zeros(n, dtype=float)
-  if n < 3:
-    return kappa
-  for i in range(1, n - 1):
-    x0, y0 = float(x[i - 1]), float(y[i - 1])
-    x1, y1 = float(x[i]), float(y[i])
-    x2, y2 = float(x[i + 1]), float(y[i + 1])
-    a = math.hypot(x1 - x0, y1 - y0)
-    b = math.hypot(x2 - x1, y2 - y1)
-    c = math.hypot(x2 - x0, y2 - y0)
-    area2 = abs((x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0))
-    denom = a * b * c
-    kappa[i] = (2.0 * area2 / denom) if denom > 1e-3 else 0.0
-  kappa[0] = kappa[1]
-  kappa[-1] = kappa[-2]
-  return kappa
-
-
-def speeds_from_path(t: np.ndarray, x: np.ndarray, y: np.ndarray) -> np.ndarray:
-  """Path speeds from (x,y,t), then MA + curvature-based speed cap for comfort."""
-  v = np.zeros(len(t), dtype=float)
-  px, py, pt = 0.0, 0.0, 0.0
-  for i in range(len(t)):
-    dt = max(float(t[i] - pt), 1e-3)
-    v[i] = math.hypot(float(x[i]) - px, float(y[i]) - py) / dt
-    px, py, pt = float(x[i]), float(y[i]), float(t[i])
-
-  # 3-point moving average to kill segment noise
-  v_s = v.copy()
-  for i in range(len(v)):
-    i0, i1 = max(0, i - 1), min(len(v) - 1, i + 1)
-    v_s[i] = float(np.mean(v[i0:i1 + 1]))
-
-  # Limit speed in bends: v <= sqrt(a_lat_max / |κ|)
-  kappa = _segment_curvatures(x, y)
-  for i in range(len(v_s)):
-    k = abs(float(kappa[i]))
-    if k > 1e-4:
-      v_s[i] = min(v_s[i], math.sqrt(A_LAT_MAX / k))
-
-  return v_s
-
-
-def accel_from_local_speeds(t: np.ndarray, v: np.ndarray, v_ego: float, a_ego: float,
-                           action_t: float) -> float:
-  v_t = float(np.interp(action_t, t, v))
-  return float(2.0 * (v_t - v_ego) / action_t - a_ego)
-
-
-class WaypointTracker:
-  def __init__(self):
-    self.t = T_WAYPOINTS.copy()
-    self.x = np.zeros(N_WAYPOINTS, dtype=float)
-    self.y = np.zeros(N_WAYPOINTS, dtype=float)
-    self.v = np.zeros(N_WAYPOINTS, dtype=float)
-    self.has_waypoints = False
-    self.last_recv_mono = 0.0
-    self.prev_kappa = 0.0
-    self.prev_a = 0.0
-    self.prev_action_mono: float | None = None
-
-  def update_from_plan(self, plan: UnpackedPlan, recv_mono: float | None = None) -> None:
+  def update_from_plan(self, plan: UnpackedPlan, recv_mono: float) -> None:
     if plan.n != N_WAYPOINTS:
       raise ValueError(f"expected n={N_WAYPOINTS}, got {plan.n}")
+    age = max(plan.odom_t_s - plan.plan_t_s, 0.0)
+    self.traj = trajectory_from_plan(self.odom, plan.x, plan.y, plan.waypoint_times_from_plan(),
+                                     odom_stamp_mono=recv_mono - TRANSIT_S, age_at_stamp=age, now=recv_mono)
+    self.last_recv_mono = recv_mono
+    self.plan_latency = age
 
-    now = time.monotonic() if recv_mono is None else recv_mono
-    # waypoint k targets plan_t + (k+1)*0.5; shift onto "seconds from now" and drop what has passed
-    age = max(plan.odom_t_s - plan.plan_t_s, 0.0) + TRANSIT_S
-    t = plan.waypoint_times_from_plan() - age
-    keep = t >= MIN_WAYPOINT_T
-    if t[-1] < MIN_HORIZON_S or int(np.count_nonzero(keep)) < 2:
-      raise ValueError(f"plan expired: {age:.2f}s old leaves {max(t[-1], 0.0):.2f}s of horizon")
-    self.t = t[keep]
-    self.x = plan.x[keep].astype(float)
-    self.y = plan.y[keep].astype(float)
-    self.v = speeds_from_path(self.t, self.x, self.y)
-    self.has_waypoints = True
+  def update_mock(self, now: float, v_ego: float) -> None:
+    v = max(v_ego, 1.0)
+    self.traj = trajectory_from_plan(self.odom, T_WAYPOINTS * v, np.zeros(N_WAYPOINTS), T_WAYPOINTS,
+                                     odom_stamp_mono=now, age_at_stamp=0.0, now=now)
     self.last_recv_mono = now
 
-  def update_local_waypoints(self, x: np.ndarray, y: np.ndarray,
-                             t: np.ndarray | None = None,
-                             v: np.ndarray | None = None) -> None:
-    x = np.asarray(x, dtype=float).reshape(-1)
-    y = np.asarray(y, dtype=float).reshape(-1)
-    assert x.shape == y.shape == (N_WAYPOINTS,)
-    self.t = T_WAYPOINTS.copy() if t is None else np.asarray(t, dtype=float).reshape(-1)
-    self.x, self.y = x, y
-    self.v = speeds_from_path(self.t, self.x, self.y) if v is None else np.asarray(v, dtype=float)
-    self.has_waypoints = True
-    self.last_recv_mono = time.monotonic()
+  def plan_age(self, now: float) -> float:
+    return now - self.last_recv_mono
 
-  def fresh(self, now: float | None = None) -> bool:
-    if not self.has_waypoints:
-      return False
-    now = time.monotonic() if now is None else now
-    return (now - self.last_recv_mono) <= WAYPOINT_TIMEOUT_S
-
-  def get_actions(self, v_ego: float, a_ego: float) -> tuple[float, float] | None:
-    now = time.monotonic()
-    if not self.fresh(now):
-      self.prev_action_mono = None
-      return None
-
-    dt = DT_MDL if self.prev_action_mono is None else max(now - self.prev_action_mono, 1e-3)
-    self.prev_action_mono = now
-
-    age = now - self.last_recv_mono
-    t_now = self.t - age
-    if t_now[-1] <= 0.05:
-      return None
-    t_use = np.maximum(t_now, 1e-3)
-
-    action_t = lookahead_time(v_ego)
-    # Stay inside remaining horizon
-    action_t = float(min(action_t, float(t_use[-1]) * 0.95))
-
-    kappa_raw, _, _ = curvature_from_local_waypoints(t_use, self.x, self.y, action_t)
-    a_raw = accel_from_local_speeds(t_use, self.v, v_ego, a_ego, action_t)
-    a_raw = float(np.clip(a_raw, ACCEL_MIN, ACCEL_MAX))
-
-    # EMA then rate-limit (jerk) for comfort
-    kappa = float(smooth_value(kappa_raw, self.prev_kappa, LAT_SMOOTH_SECONDS, dt=dt))
-    a = float(smooth_value(a_raw, self.prev_a, LONG_SMOOTH_SECONDS, dt=dt))
-    kappa = rate_limit(kappa, self.prev_kappa, MAX_KAPPA_RATE, dt)
-    a = rate_limit(a, self.prev_a, MAX_ACCEL_JERK, dt)
-    a = float(np.clip(a, ACCEL_MIN, ACCEL_MAX))
-
-    self.prev_kappa, self.prev_a = kappa, a
-    return kappa, a
+  def active(self, now: float) -> bool:
+    return (self.traj is not None and self.plan_age(now) <= WAYPOINT_TIMEOUT_S
+            and self.traj.t_end - now > END_MARGIN_S)
 
 
-def _mock_straight_waypoints(v_ego: float) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-  v = max(v_ego, MIN_SPEED)
-  x = T_WAYPOINTS * v
-  y = np.zeros_like(x)
-  return x, y, np.full_like(x, v)
+def _drain_udp(sock: socket.socket, follower: WaypointFollower) -> bool:
+  got = False
+  while True:
+    try:
+      blob, _addr = sock.recvfrom(4096)
+    except BlockingIOError:
+      break
+    try:
+      follower.update_from_plan(unpack_plan_bytes(blob), time.monotonic())
+      got = True
+    except ValueError as e:
+      cloudlog.warning(f"waypointsd bad UDP plan: {e}")
+  return got
 
 
 def _open_udp(port: int) -> socket.socket:
@@ -252,91 +120,99 @@ def _open_udp(port: int) -> socket.socket:
   return sock
 
 
-def _drain_udp(sock: socket.socket, tracker: WaypointTracker) -> bool:
-  got = False
-  while True:
-    try:
-      blob, _addr = sock.recvfrom(4096)
-    except BlockingIOError:
-      break
-    try:
-      plan = unpack_plan_bytes(blob)
-      tracker.update_from_plan(plan)
-      got = True
-    except ValueError as e:
-      cloudlog.warning(f"waypointsd bad UDP plan: {e}")
-  return got
-
-
 def main():
+  config_realtime_process(5, Priority.CTRL_LOW)  # plannerd's slot, plannerd is off in WaypointMode
+
   params = Params()
   cloudlog.info("waypointsd is waiting for CarParams")
-  messaging.log_from_bytes(params.get("CarParams", block=True), car.CarParams)
+  CP = messaging.log_from_bytes(params.get("CarParams", block=True), car.CarParams)
 
-  sm = messaging.SubMaster(['carState', 'carControl', 'selfdriveState', 'modelV2'], poll='modelV2')
+  sm = messaging.SubMaster(['carState', 'carControl', 'controlsState', 'lateralDelay'])
   # plannerd is off in WaypointMode, so we also own driverAssistance (selfdrived requires it alive)
   pm = messaging.PubMaster(['lateralManeuverPlan', 'longitudinalPlan', 'driverAssistance', 'alertDebug'])
 
-  tracker = WaypointTracker() # plan 저장
-  udp_sock = None if USE_MOCK else _open_udp(UDP_PORT) # mock이 아닐때만 9845 listen
+  follower = WaypointFollower(DT_MDL)
+  udp_sock = None if USE_MOCK else _open_udp(UDP_PORT)
   if USE_MOCK:
     cloudlog.warning("waypointsd WAYPOINTS_MOCK=1 — using straight mock, not ROS2")
 
+  a_loss = 0.0
+  rk = Ratekeeper(1.0 / DT_MDL, print_delay_threshold=None)
   while True:
-    sm.update()
+    sm.update(0)
+    now = time.monotonic()
 
     CS = sm['carState']
-    v_ego = max(CS.vEgo, 0.0) # 현재 속도
-    a_ego = float(CS.aEgo) # 현재 가속도
+    v_ego = max(CS.vEgo, 0.0)
+    a_ego = float(CS.aEgo)
+    curvature_meas = float(sm['controlsState'].curvature)
+    lat_delay = float(sm['lateralDelay'].lateralDelay) if sm.seen['lateralDelay'] else CP.steerActuatorDelay + 0.2
+    long_delay = float(CP.longitudinalActuatorDelay)
 
+    follower.update_odometry(now, v_ego, curvature_meas)
     if USE_MOCK:
-      x, y, v = _mock_straight_waypoints(v_ego)
-      tracker.update_local_waypoints(x, y, v=v)
+      follower.update_mock(now, v_ego)
     elif udp_sock is not None:
-      _drain_udp(udp_sock, tracker)
+      _drain_udp(udp_sock, follower)
 
-    # k, a 계산
-    actions = tracker.get_actions(v_ego, a_ego) # fresh면 k, a 계산
+    long_enabled = bool(sm['carControl'].longActive)
     lat_active = bool(sm['carControl'].latActive)
-    age = (time.monotonic() - tracker.last_recv_mono) if tracker.has_waypoints else float("inf")
-    action_t = lookahead_time(v_ego)
+    age = follower.plan_age(now)
 
-    # 화면 debug
+    if not long_enabled:
+      # like plannerd on long_control_off: start from the measured state when control begins
+      follower.ctrl.reset(curvature_meas, float(np.clip(a_ego, ACCEL_MIN, ACCEL_MAX)))
+
+    out = None
+    if follower.active(now) and follower.traj is not None:
+      out = follower.ctrl.update(follower.traj, follower.odom, now, v_ego, a_ego, curvature_meas, lat_delay, long_delay)
+
     alert_msg = messaging.new_message('alertDebug')
     alert_msg.valid = True
-    if actions is None:
-      alert_msg.alertDebug.alertText1 = 'waypointsd: waiting for plan'
-      alert_msg.alertDebug.alertText2 = f'udp:{UDP_PORT} age={age:.2f}s mock={int(USE_MOCK)}'
-      kappa, a_target = 0.0, 0.0
-    else:
-      kappa, a_target = actions
-      alert_msg.alertDebug.alertText1 = f'wp κ={kappa:+.4f} a={a_target:+.2f}'
-      alert_msg.alertDebug.alertText2 = f'v={v_ego * 3.6:.1f}km/h t_la={action_t:.2f}s age={age * 1000:.0f}ms'
-    pm.send('alertDebug', alert_msg)
-
-    # lateralPlan 계산
     lat_msg = messaging.new_message('lateralManeuverPlan')
-    lat_msg.valid = actions is not None and lat_active
-    if lat_msg.valid:
-      lat_msg.lateralManeuverPlan.desiredCurvature = float(kappa)
-    pm.send('lateralManeuverPlan', lat_msg)
-
-    # longitudinalPlan 계산
     long_msg = messaging.new_message('longitudinalPlan')
     long_msg.valid = True
     long_plan = long_msg.longitudinalPlan
-    long_plan.aTarget = float(a_target) if actions is not None else 0.0
-    long_plan.shouldStop = bool(should_stop(v_ego, long_plan.aTarget))
+
+    if out is not None:
+      a_target = float(np.clip(out.accel, ACCEL_MIN, ACCEL_MAX))
+      a_loss = a_target
+      lat_msg.valid = lat_active
+      if lat_active:
+        lat_msg.lateralManeuverPlan.desiredCurvature = float(out.curvature)
+      long_plan.aTarget = a_target
+      long_plan.shouldStop = out.should_stop
+      long_plan.allowThrottle = True
+      alert_msg.alertDebug.alertText1 = f'wp κ={out.curvature:+.4f} a={a_target:+.2f} {"STOP" if follower.traj and follower.traj.is_stop else ""}'
+      alert_msg.alertDebug.alertText2 = (f'ey={out.e_lat:+.2f}m eψ={np.degrees(out.e_psi):+.1f}° es={out.e_s:+.1f}m '
+                                         f'vref={out.v_ref * 3.6:.0f} lat={follower.plan_latency:.2f}s age={age * 1000:.0f}ms')
+    else:
+      # plan lost: E2E keeps steering, we brake gently to a stop
+      if not long_enabled:
+        a_loss = 0.0
+      a_loss = max(LOSS_DECEL, min(a_loss, 0.0) - LOSS_JERK * DT_MDL)
+      follower.ctrl.reset(curvature_meas, a_loss)
+      lat_msg.valid = False
+      long_plan.aTarget = a_loss
+      long_plan.shouldStop = bool(v_ego < 0.3)
+      long_plan.allowThrottle = False
+      alert_msg.alertDebug.alertText1 = 'waypointsd: no plan - slowing down'
+      alert_msg.alertDebug.alertText2 = f'udp:{UDP_PORT} age={min(age, 99.0):.2f}s mock={int(USE_MOCK)}'
+
     long_plan.allowBrake = True
-    long_plan.allowThrottle = bool(actions is not None)
     long_plan.hasLead = False
-    long_plan.speeds = [0.2]
+    long_plan.speeds = [float(out.v_ref) if out is not None else 0.0]
+    long_plan.accels = [float(long_plan.aTarget)]
+    pm.send('lateralManeuverPlan', lat_msg)
     pm.send('longitudinalPlan', long_msg)
+    pm.send('alertDebug', alert_msg)
 
     # no lane departure warnings in WaypointMode, but selfdrived needs the message alive at 20 Hz
     assistance_msg = messaging.new_message('driverAssistance')
     assistance_msg.valid = True
     pm.send('driverAssistance', assistance_msg)
+
+    rk.keep_time()
 
 
 if __name__ == '__main__':
