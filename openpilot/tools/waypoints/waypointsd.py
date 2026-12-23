@@ -48,11 +48,15 @@ N_WAYPOINTS = 8
 T_WAYPOINTS = (np.arange(N_WAYPOINTS, dtype=float) + 1.0) * DT_WAYPOINT  # 0.5 .. 4.0
 
 # Lookahead time scales with speed: t = clip(L/v), L = clip(gain*v, Lmin, Lmax)
-LOOKAHEAD_GAIN = 1.0          # seconds of "distance gain" ~ L ≈ v * gain at mid speeds
-LOOKAHEAD_MIN_M = 3.0
-LOOKAHEAD_MAX_M = 12.0
+# The lookahead must be well above the steering loop's lag (~0.9 s to 63 % of a curvature request
+# at 5 m/s: lagd delay buffer + torque ramp limit + EPS), or pure pursuit oscillates and diverges.
+# Values from the closed-loop simulator (IRiS_AV_dataset planning/irisav_ctrlsim), baseline car
+# model: retune on the car, below 5 m/s first.
+LOOKAHEAD_GAIN = 3.0          # seconds of "distance gain" ~ L ≈ v * gain at mid speeds
+LOOKAHEAD_MIN_M = 8.0
+LOOKAHEAD_MAX_M = 60.0
 ACTION_T_MIN = 0.35
-ACTION_T_MAX = 1.2
+ACTION_T_MAX = 4.0            # get_actions also keeps it inside the plan's remaining horizon
 
 LAT_SMOOTH_SECONDS = 0.2
 LONG_SMOOTH_SECONDS = 0.4
@@ -94,11 +98,14 @@ def rate_limit(new: float, prev: float, max_rate: float, dt: float) -> float:
 
 def curvature_from_local_waypoints(t: np.ndarray, x: np.ndarray, y: np.ndarray,
                                   action_t: float) -> tuple[float, float, float]:
+  """Pure-pursuit curvature towards the plan point at action_t, in openpilot's sign convention:
+  desiredCurvature is positive for a RIGHT turn (controlsd: curvature = -VM.calc_curvature(...)),
+  while the plan's y is positive to the LEFT (imu_link). A target on the left gives kappa < 0."""
   x_t = float(np.interp(action_t, t, x))
   y_t = float(np.interp(action_t, t, y))
   L = max(math.hypot(x_t, y_t), MIN_LOOKAHEAD)
   alpha = math.atan2(y_t, x_t)
-  kappa = 2.0 * math.sin(alpha) / L
+  kappa = -2.0 * math.sin(alpha) / L
   return float(kappa), x_t, y_t
 
 
