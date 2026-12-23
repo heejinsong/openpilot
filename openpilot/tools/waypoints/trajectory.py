@@ -7,8 +7,9 @@ smoothing + half a cycle). This module does the same for the external planner:
 
   1. EgoOdometry dead-reckons the car (vEgo, measured curvature) so a plan can be pinned to the
      ground at the moment it was computed and re-read from wherever the car is now.
-  2. Trajectory turns the timed (x, y) waypoints, plus the car's own pose at plan_t as the first
-     point, into a smooth path p(T) per axis over absolute time (quartic least squares), so velocity,
+  2. Trajectory turns the timed (x, y) waypoints into a smooth path p(T) per axis over absolute time
+     (quartic least squares; the speed profile's fit also gets the car's own pose at plan_t as its
+     first point, the steering geometry's fit does not), so velocity,
      tangential acceleration, heading and curvature come from derivatives instead of finite
      differences of 0.5 s-spaced points, and waypoint noise is averaged instead of amplified.
   3. TrackingController produces
@@ -32,7 +33,7 @@ from dataclasses import dataclass
 import numpy as np
 
 # ---- timing (mirrors modeld) ----
-LAT_SMOOTH_SECONDS = 0.0      # modeld.LAT_SMOOTH_SECONDS
+LAT_SMOOTH_SECONDS = 0.2      # modeld uses 0.0; 0.2 lowers the lateral jerk of the feedback at no cost in error
 LONG_SMOOTH_SECONDS = 0.3     # modeld.LONG_SMOOTH_SECONDS
 
 # ---- plan handling ----
@@ -42,9 +43,12 @@ STOP_PATH_LEN_M = 0.5         # a plan whose points span less than this is a sto
 
 # ---- lateral feedback (linearized pure pursuit on the error, around the feedforward) ----
 #   kappa_fb = 2*e_y/Ld^2 + 2*sin(e_psi)/Ld, Ld = v*T  ->  zeta = 0.707, wn = sqrt(2)/T
-LAT_FB_TIME = 1.0             # s
-LAT_FB_LD_MIN = 4.0           # m, caps the gain at low speed
-LAT_FB_LD_MAX = 25.0          # m
+# T must be well above the steering loop's lag. Values from the closed-loop simulator (IRiS_AV_dataset
+# planning/irisav_ctrlsim, tools/tune_action.py), baseline car model: 1.0 s / 4 m was unstable below
+# ~6 m/s and after a lateral offset, 2.5 s still failed with a slower steering column. Retune on the car.
+LAT_FB_TIME = 3.0             # s
+LAT_FB_LD_MIN = 8.0           # m, caps the gain at low speed
+LAT_FB_LD_MAX = 60.0          # m
 LAT_FB_FULL_SPEED = 2.0       # m/s, feedback fades in below this (heading is ill-defined at standstill)
 CURV_FULL_SPEED = 1.0         # m/s, path curvature from derivatives fades in above this
 MAX_CURVATURE = 0.2           # 1/m, same as drive_helpers.MAX_CURVATURE
@@ -60,7 +64,13 @@ LONG_FB_MAX = 1.0
 PATH_FIT = "lsq"              # "lsq": least squares over the kept points, "spline": interpolate exactly
 FIT_DEGREE = 4                # quartic: follows an S-bend over the ~4 s of a fresh plan, still averages noise
 
-ANCHOR_EGO_AT_PLAN_T = True   # add the car's own pose at plan_t as the plan's first point (see trajectory_from_plan)
+# Add the car's own pose at plan_t as the plan's first point (see trajectory_from_plan).
+# For the speed profile (v, a, schedule): yes - it pins the fit at the near end, where the commands are read.
+# For the steering geometry (position, heading, curvature): no - when the car is off the plan the fit bends
+# from the car to the plan, and that bend's curvature cancels the cross-track feedback (in the closed-loop
+# simulator no setting with the anchor in the steering path was stable on all tests).
+ANCHOR_EGO_AT_PLAN_T = True
+ANCHOR_EGO_LATERAL = False
 
 SEARCH_DT = 0.02              # s, resolution of the nearest-point search along the path
 
@@ -210,7 +220,10 @@ class PathSample:
 class Trajectory:
   """Timed path in the odometry frame, built from one plan."""
 
-  def __init__(self, t_abs: np.ndarray, x_w: np.ndarray, y_w: np.ndarray, stop_heading: float, is_stop: bool | None = None):
+  def __init__(self, t_abs: np.ndarray, x_w: np.ndarray, y_w: np.ndarray, stop_heading: float, is_stop: bool | None = None,
+               path_points: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None):
+    """t_abs, x_w, y_w: the points of the timed fit (speed, acceleration, schedule) - see sample().
+    path_points (t, x, y): the points of the steering geometry - see sample_path(); None: the same points."""
     self.t = np.asarray(t_abs, dtype=float)
     self.x_w = np.asarray(x_w, dtype=float)
     self.y_w = np.asarray(y_w, dtype=float)
@@ -220,14 +233,27 @@ class Trajectory:
     self.stop_heading = stop_heading      # tangent used when the plan is a stop plan
     self.sx = path_model(self.t, self.x_w)
     self.sy = path_model(self.t, self.y_w)
+    if path_points is None:
+      self.px, self.py = self.sx, self.sy
+    else:
+      pt, px, py = (np.asarray(v, dtype=float) for v in path_points)
+      self.px, self.py = path_model(pt, px), path_model(pt, py)
 
   @property
   def t_end(self) -> float:
     return float(self.t[-1])
 
   def sample(self, tq) -> PathSample:
-    x, dx, ddx = self.sx(tq)
-    y, dy, ddy = self.sy(tq)
+    """The timed fit: what the longitudinal controller reads."""
+    return self._sample(self.sx, self.sy, tq)
+
+  def sample_path(self, tq) -> PathSample:
+    """The steering geometry: what the lateral controller reads."""
+    return self._sample(self.px, self.py, tq)
+
+  def _sample(self, sx, sy, tq) -> PathSample:
+    x, dx, ddx = sx(tq)
+    y, dy, ddy = sy(tq)
     if self.is_stop:
       z = np.zeros_like(x)
       return PathSample(np.full_like(x, self.x_w[-1]), np.full_like(y, self.y_w[-1]), z, z,
@@ -259,6 +285,7 @@ def trajectory_from_plan(odom: EgoOdometry, plan_x: np.ndarray, plan_y: np.ndarr
 
   is_stop = bool(np.sum(np.hypot(np.diff(x_w), np.diff(y_w))) < STOP_PATH_LEN_M)
 
+  t_wp, x_wp, y_wp = t_abs, x_w, y_w            # the planner's own points
   if ANCHOR_EGO_AT_PLAN_T and not is_stop:
     # The planner started this plan from where the car was at plan_t. That point is known here (odometry)
     # and pins the fit at the near end, where the commands are read; without it a fresh plan has no data
@@ -272,7 +299,12 @@ def trajectory_from_plan(odom: EgoOdometry, plan_x: np.ndarray, plan_y: np.ndarr
   keep = t_abs >= now - KEEP_PAST_S
   if t_abs[-1] - now < MIN_HORIZON_S or int(np.count_nonzero(keep)) < 2:
     raise ValueError(f"plan expired: {max(t_abs[-1] - now, 0.0):.2f}s of horizon left")
-  return Trajectory(t_abs[keep], x_w[keep], y_w[keep], stop_heading=psi0, is_stop=is_stop)
+  path_points = None
+  if not ANCHOR_EGO_LATERAL:
+    keep_wp = t_wp >= now - KEEP_PAST_S
+    if int(np.count_nonzero(keep_wp)) >= 2:     # else: steer on the anchored fit rather than on one point
+      path_points = (t_wp[keep_wp], x_wp[keep_wp], y_wp[keep_wp])
+  return Trajectory(t_abs[keep], x_w[keep], y_w[keep], stop_heading=psi0, is_stop=is_stop, path_points=path_points)
 
 
 @dataclass
@@ -319,7 +351,7 @@ class TrackingController:
       xp, yp, psip = arc_step(xe, ye, psie, v, curvature_meas, lat_t)
       # nearest path point to that predicted pose (spatial, so schedule errors don't leak into steering)
       ts = np.arange(now - KEEP_PAST_S, max(traj.t_end, now + lat_t) + 1.0, SEARCH_DT)
-      ps = traj.sample(ts)
+      ps = traj.sample_path(ts)
       d2 = (ps.x - xp) ** 2 + (ps.y - yp) ** 2
       j = int(np.argmin(d2))
       dxp, dyp = ps.x[j] - xp, ps.y[j] - yp

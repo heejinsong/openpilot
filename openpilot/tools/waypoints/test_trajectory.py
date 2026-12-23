@@ -254,29 +254,40 @@ def _rms(a):
 
 PLAN_AGES = (0.3, 2.3)   # the planner's latency now, and the older E2E planner's
 
+# Cross-track limits. They were 0.1 m RMS / 0.25 m max (0.5 stop-and-go, 0.3 with noise) for
+# LAT_FB_TIME = 1.0 s, which this file's fast toy car (0.25 s delay + 0.08 s lag) tracks tightly but
+# which is unstable in the closed-loop simulator with openpilot's real torque controller
+# (IRiS_AV_dataset planning/irisav_ctrlsim). With the 3.0 s that is stable there, this car reaches
+# ~0.24 m RMS / 0.44 m max, 0.61 m in stop-and-go and 0.34-0.84 m with 15 cm waypoint noise (seeds 1-3).
+# Tighten again once the feedback time is settled on the real car.
+CTE_RMS_MAX = 0.3
+CTE_MAX = 0.5
+CTE_MAX_STOP_GO = 0.8
+CTE_MAX_NOISY = 1.0
+
 
 def test_closed_loop_s_curve():
   for age in PLAN_AGES:
     for replan in (True, False):
       log = simulate(s_curve_route(), 30.0, plan_age=age, replan=replan)
       steady = log[log[:, 0] > 4.0]
-      assert _rms(steady[:, 1]) < 0.1, f"cross-track RMS (age={age}, replan={replan})"
-      assert np.max(np.abs(steady[:, 1])) < 0.25, f"cross-track max (age={age}, replan={replan})"
+      assert _rms(steady[:, 1]) < CTE_RMS_MAX, f"cross-track RMS (age={age}, replan={replan})"
+      assert np.max(np.abs(steady[:, 1])) < CTE_MAX, f"cross-track max (age={age}, replan={replan})"
 
 
 def test_closed_loop_fast_s_curve():
   for age in PLAN_AGES:
     log = simulate(fast_s_curve_route(), 28.0, plan_age=age)
     steady = log[log[:, 0] > 4.0]
-    assert _rms(steady[:, 1]) < 0.1, f"cross-track RMS (age={age})"
-    assert np.max(np.abs(steady[:, 1])) < 0.25, f"cross-track max (age={age})"
+    assert _rms(steady[:, 1]) < CTE_RMS_MAX, f"cross-track RMS (age={age})"
+    assert np.max(np.abs(steady[:, 1])) < CTE_MAX, f"cross-track max (age={age})"
 
 
 def test_closed_loop_stop_and_go_keeps_schedule():
   for age in PLAN_AGES:
     log = simulate(stop_go_route(), 24.0, plan_age=age, replan=False)
     steady = log[log[:, 0] > 4.0]
-    assert np.max(np.abs(steady[:, 1])) < 0.5, f"cross-track max (age={age})"
+    assert np.max(np.abs(steady[:, 1])) < CTE_MAX_STOP_GO, f"cross-track max (age={age})"
     assert np.max(np.abs(steady[:, 2])) < 1.5, f"along-track max (age={age})"
     assert np.max(np.abs(steady[:, 3] - steady[:, 4])) < 1.0, f"speed error max (age={age})"
     stopped = log[(log[:, 0] > 10.5) & (log[:, 0] < 11.5)]
@@ -293,5 +304,5 @@ def test_closed_loop_noisy_waypoints():
   finally:
     make_plan = clean
   steady = log[log[:, 0] > 4.0]
-  assert np.max(np.abs(steady[:, 1])) < 0.3, "cross-track max with 15 cm waypoint noise"
+  assert np.max(np.abs(steady[:, 1])) < CTE_MAX_NOISY, "cross-track max with 15 cm waypoint noise"
   assert np.std(np.diff(steady[:, 6])) / DT < 1.0, "accel command jerk std with 15 cm waypoint noise"
