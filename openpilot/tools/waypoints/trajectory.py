@@ -18,6 +18,9 @@ smoothing + half a cycle). This module does the same for the external planner:
        desired accel      = path tangential acceleration one longitudinal delay ahead
                             + speed and along-track (schedule) error feedback
 
+Sign: everything here is x forward, y left, heading counter-clockwise, so curvature is positive to
+the LEFT - the opposite of openpilot's curvature. waypointsd converts on the way in and out.
+
 Pure math only (numpy), no messaging, so it can be tested and simulated offline.
 """
 from __future__ import annotations

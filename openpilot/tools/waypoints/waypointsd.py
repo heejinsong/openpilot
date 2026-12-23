@@ -11,6 +11,10 @@ Output, like modeld's `action` (see trajectory.py for the math):
   longitudinalPlan.aTarget / shouldStop acceleration needed one longitudinal delay from now
 controlsd turns these into torque/angle and accel commands exactly as it does for the E2E model.
 
+Sign: the plan and trajectory.py are x forward, y left, so their curvature is positive to the LEFT.
+openpilot's curvature (controlsState.curvature, desiredCurvature) is positive to the RIGHT. Both are
+converted here, at the boundary: the measured curvature on the way in, the command on the way out.
+
 Timing: plans arrive already aged (t - plan_t, both laptop clock, ~2.3 s with the E2E planner) plus
 WAYPOINTS_TRANSIT_S (laptop-to-device latency, default 0.03). Each plan is pinned to the ground with
 the device's own odometry at its odom stamp, so the car's motion during transit and between plans is
@@ -145,7 +149,7 @@ def main():
     CS = sm['carState']
     v_ego = max(CS.vEgo, 0.0)
     a_ego = float(CS.aEgo)
-    curvature_meas = float(sm['controlsState'].curvature)
+    curvature_meas = -float(sm['controlsState'].curvature)  # openpilot: + = right -> trajectory.py: + = left
     lat_delay = float(sm['lateralDelay'].lateralDelay) if sm.seen['lateralDelay'] else CP.steerActuatorDelay + 0.2
     long_delay = float(CP.longitudinalActuatorDelay)
 
@@ -179,11 +183,11 @@ def main():
       a_loss = a_target
       lat_msg.valid = lat_active
       if lat_active:
-        lat_msg.lateralManeuverPlan.desiredCurvature = float(out.curvature)
+        lat_msg.lateralManeuverPlan.desiredCurvature = -float(out.curvature)  # + = left -> openpilot: + = right
       long_plan.aTarget = a_target
       long_plan.shouldStop = out.should_stop
       long_plan.allowThrottle = True
-      alert_msg.alertDebug.alertText1 = f'wp κ={out.curvature:+.4f} a={a_target:+.2f} {"STOP" if follower.traj and follower.traj.is_stop else ""}'
+      alert_msg.alertDebug.alertText1 = f'wp κ={-out.curvature:+.4f} a={a_target:+.2f} {"STOP" if follower.traj and follower.traj.is_stop else ""}'
       alert_msg.alertDebug.alertText2 = (f'ey={out.e_lat:+.2f}m eψ={np.degrees(out.e_psi):+.1f}° es={out.e_s:+.1f}m '
                                          f'vref={out.v_ref * 3.6:.0f} lat={follower.plan_latency:.2f}s age={age * 1000:.0f}ms')
     else:

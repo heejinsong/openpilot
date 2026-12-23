@@ -13,6 +13,7 @@ curvature), fits a smooth timed path through the waypoints, and outputs what is 
 delay from now:
 - `lateralManeuverPlan.desiredCurvature` = path curvature at the point the car reaches after
   `lateralDelay` (lagd) + feedback on the predicted cross-track / heading error
+  (the plan is y = left; openpilot curvature is positive to the right, `waypointsd` converts both ways)
 - `longitudinalPlan.aTarget` = path acceleration `longitudinalActuatorDelay + 0.3 s` ahead
   + speed / schedule-error feedback
 
